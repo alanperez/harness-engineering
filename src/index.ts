@@ -4,7 +4,7 @@ config ({ path: ".dev.vars" });
 import express from "express";
 import { createServer } from "node:http";
 import { WebSocketServer, type WebSocket } from "ws";
-import { createEmitter, EventBus } from "./bus";
+import { createEmitter, EventBus } from "../harness/bus";
 import { runAgent } from "../harness/runtime";
 import { EventType, type ClientMessage} from "@shared/events";
 
