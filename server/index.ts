@@ -1,6 +1,6 @@
 import './env';
 import { DBOS } from "@dbos-inc/dbos-sdk";
-import { ensureSchema } from '../harness/db';
+import { ensureSchema, clearEventLog } from '../harness/db';
 import { subscribe, history } from '../harness/bus';
 
 import express from "express";
@@ -21,12 +21,22 @@ async function main() {
 
     const app = express();
     // const PORT = Number(process.env.PORT ?? 8787);
-    
+    app.use(( _req, res, next ) => {
+        res.setHeader("Access-Control-Allow-Origin", "*");
+        next()
+    })
+
     app.get("/health", (_req, res) => {
         res.json({ ok: true })
     });
     
-    
+    // Clear the durable log. The inspector calls this then reloads.
+    app.post("/api/clear", async (_req, res) => {
+        await clearEventLog();
+        res.json({ ok: true})
+    })
+
+
     const server = createServer(app);
     const wss = new WebSocketServer({ server, path: "/ws"});
    
