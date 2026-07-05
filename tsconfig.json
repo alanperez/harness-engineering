@@ -9,10 +9,11 @@
     // See also https://aka.ms/tsconfig/module
     "module": "ESNext",
     "target": "ES2022",
-    "types": ["node"],
+    "moduleResolution": "bundler",
     // For nodejs:
-    // "lib": ["esnext"],
-    // "types": ["node"],
+    "lib": ["esnext", "ES2023", "DOM", "DOM.Iterable"],
+    "types": ["node"],
+    "esModuleInterop": true,
     // and npm install -D @types/node
 
     // Other Outputs
@@ -33,6 +34,7 @@
     // "noPropertyAccessFromIndexSignature": true,
 
     // Recommended Options
+    "resolveJsonModule": true,
     "strict": true,
     "jsx": "react-jsx",
     "verbatimModuleSyntax": true,
@@ -46,5 +48,5 @@
       "@shared/*": ["./shared/*"]
     }
   },
-  "include": ["src","shared", "harness", "web"]
+  "include": ["server","shared", "harness", "web"]
 }

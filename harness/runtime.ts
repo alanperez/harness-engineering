@@ -1,103 +1,135 @@
-import { randomUUID } from "node:crypto";
-import { EventType, type Emit } from "@shared/events";
-
+import {DBOS} from "@dbos-inc/dbos-sdk";
 import {streamText} from "ai"; // goes to our llm provider with our messages and stream the response back, going stream to stream in the ui token by token
-import type { ModelMessage } from "ai";
+import type { ModelMessage, JSONValue } from "ai";
+import { EventType } from "@shared/events";
+import { emit } from "./bus";
 import { model } from "./model";
-import {tools} from './tools';
+import {tools, runTool} from './tools';
 import { SYSTEM_PROMPT } from "./system-prompt";
+
 
 // Safety cap so a confused model can't loop forever (you can think of a step as a turn or a loop)
 const MAX_STEPS = 10;
 
-// THE BRITTLE/BAD AGENT
-// This is a script with an LLM in the middle. It works in a demo and dies in production multiiple ways:
-//
-// - the `messages` array lives in memory -> crashes which is total loss
-// - tools run with no mediation -> `sendReply` just fires
-// history only grows -> context bloat
-// one agent does everything -> no specialization
+type ToolCall = { toolCallId: string, toolName: string, input: Record<string, unknown> };
 
+// each time we do a tool call its a turn, we want to keep track of our turns in the eventlog 
+type Turn = { text: string, toolCalls: ToolCall[], responseMessages: ModelMessage[] };
 
-export async function runAgent(opts: { input: string; emit: Emit }): Promise<void> {
-    const { input, emit } = opts;
-    const workflowId = randomUUID();
+// One model turn: stream tokens out as events, then return the assistants messages and any tool calls.
+//We run this as a DBOS step, so a completed turn is checkpointed and never re-called, a crash WON'T rebill the LLM.
+async function modelTurn(workflowId: string, messages: ModelMessage[]): Promise<Turn> {
+  const result = streamText({ model, messages, tools });
 
-    emit({ type: EventType.WorkflowStarted, workflowId, input});
+  for await (const part of result.fullStream) {
+    if (part.type === "text-delta") {
+      await emit({ type: EventType.ModelDelta, workflowId, text: part.text });
+    }
+  }
 
-    // Don't need to use the message array anymore, best to manage your own history
+  const rawCalls = await result.toolCalls;
+  return {
+    text: await result.text,
+    toolCalls: rawCalls.map((c) => ({
+      toolCallId: c.toolCallId,
+      toolName: c.toolName,
+      input: c.input as Record<string, unknown>,
+    })),
+    responseMessages: (await result.response).messages,
+  };
+}
+
+// Execute one tool
+// We run this as a DBOS step so its a side effect (e.g. sendReply actually emailing someone) runs EXACTLY ONCE
+// a completed tool step is never re-run when DBOS recovers the workflow after a crash.
+async function toolStep(workflowId: string, call: ToolCall): Promise<Record<string, unknown>> {
+    await emit({type: EventType.ToolRequested, workflowId, toolCallId: call.toolCallId,name: call.toolName, args: call.input})
+    const output = await runTool(call.toolName, call.input)
+
+    await emit({ type: EventType.ToolCompleted, workflowId, toolCallId: call.toolCallId, result: output});
+
+    return output;
+}
+
+/**
+ * The Durable Agent Loop
+ * Structurally its the same as the previous while loop, but every model call and every tool call is a DBOS step.
+ * DBOS checkpoints each steps result to Postgres. If the process crashes mid step, DBOS recovers this workflow on the next launch and resumes from the last completed step
+ *  - no repeated LLM calls
+ *  - no duplicate sends
+ *  - no lost work
+ * 
+ * The catch: the workflow body itself reruns on recovery, so it must be deterministic.
+ * All non-determinism ( the model, the tools ,the clock ) lives inside steps
+ * the body just orchestrates and rebuilds `messages` from the cached step results.
+ */
+
+async function agentWorkflow(input: string): Promise<string> {
+    const workflowId = DBOS.workflowID ?? "unknown";
+
+    await DBOS.runStep(
+        () => emit({ type: EventType.WorkflowStarted, workflowId, input}),
+        { name: "started" } // name of the step that will bei n the database
+    );
+
     const messages: ModelMessage[] = [
-        { role: 'system', content: SYSTEM_PROMPT },
-        { role: 'user', content: input }
-    ];
+        { role: "system", content: SYSTEM_PROMPT },
+        { role: "user", content: input }
+    ]
 
     let step = 0;
-    while (step < MAX_STEPS) {
-        // dont have to await since we are streaming it as itcomes in
-        const result = streamText({ model, messages, tools });  // calling the LLM
+    while(step < MAX_STEPS) {
+        const turn = await DBOS.runStep(() => modelTurn(workflowId, messages), {
+            name: `mode-${step}`
+        })
+
+
+        // Append the models models messages, including any tool results to history.
+        messages.push(...turn.responseMessages);
+
+        // No more tool calls means the model answered, so we are done.
+        if(turn.toolCalls.length === 0) {
+            await DBOS.runStep(
+                () => emit({ type: EventType.ModelCompleted, workflowId, text: turn.text }),
+                { name: `model-done-${step}` },
+            );
+            return turn.text;
+        }
+
+        // When we do have tool calls, iterate through each call and run it oursel
+        for (const call of turn.toolCalls) {
+            const output = await DBOS.runStep(() => toolStep(workflowId, call), {
+                name: `tool-${call.toolCallId}`,
+            })
+            // Feed the tool result back to the model on the next turn.
+            messages.push({
+                role: "tool",
+                content: [
+                    {
+                        type: "tool-result",
+                        toolCallId: call.toolCallId,
+                        toolName: call.toolName,
+                        output: { type: "json", value: output as JSONValue}
+                    }
+                ]
+            })
+        }
         
-        // handling the streaming
-        for await ( const part of result.fullStream) {
-            // we want to detect which type of part it is when the openai api starts streaming, it starts sending off different types of chunks
-            // each chunk is a different type like a text delta (token), tool call, results, error, etcc.
-            // we want to handle each one of those in order to emit a specific event for our ui to show our user.
-            // million diff ways to do implement, doing it this way for this project.
-            switch(part.type) {
-                case 'text-delta':
-                    // websocket, forwards the stream to a node base stream and we're just converting it into a websocket stream (transport layer)
-                    emit({ type: EventType.ModelDelta, workflowId, text: part.text })
-                    break;
-                case  'tool-call':
-                    emit({
-                        type: EventType.ToolRequested,
-                        workflowId,
-                        toolCallId: part.toolCallId,
-                        name: part.toolName,
-                        args: part.input,
-                    })
-                    break;
-                case 'tool-result':
-                    emit({
-                        type: EventType.ToolCompleted,
-                        workflowId,
-                        toolCallId: part.toolCallId,
-                        result: part.output
-                    })
-                    break;
-                case 'error':
-                    emit({ type: EventType.WorkflowFailed, workflowId, error: String(part.error)})
-                return;
-            }
-        }
-
-        // append the models messages, including any tool results to history
-        messages.push(...(await result.response).messages);
-
-        // No more tool calls meansthe model answered, so we're done
-        const toolCalls = await result.toolCalls;
-        if (toolCalls.length === 0) {
-            const text = await result.text;
-            emit({ type: EventType.ModelCompleted, workflowId, text });
-            emit({ type: EventType.WorkflowCompleted, workflowId, output: text});
-            return; 
-        }
-
         step++;
     }
 
-    // emit({
-    //     type: EventType.Log,
-    //     workflowId,
-    //     level: "warn",
-    //     message:
-    //         "No agent yet."
-    // });
-
-    // emit({ type: EventType.WorkflowCompleted, workflowId, output: "(no agent implemented yet)" });
-
-    emit({
-        type: EventType.WorkflowFailed,
-        workflowId,
-        error: `Hit the ${MAX_STEPS} step limit without finishing.`
-    });
+    await DBOS.runStep(
+        () => emit({
+            type: EventType.WorkflowFailed,
+            workflowId,
+            error: `Hit the ${MAX_STEPS}-step limit without finishing.`,
+        }),
+        { name: "failed" },
+    );
+    return ""
 }
+
+// Register the workflow with DBOS `runAgentWorkflow` is durable and recoverable.
+export const runAgentWorkflow = DBOS.registerWorkflow(agentWorkflow, {
+    name: "agentWorkflow"
+})

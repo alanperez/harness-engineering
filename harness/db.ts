@@ -14,7 +14,7 @@ if(!connectionString) {
 // postgres.js connection ( Neon requires SSL, carried in the URL )
 // We keep the pool small, this is the durable event log, not a high traffic app database
 const client = postgres(connectionString, { max: 5 });
-export const db = drizzle(client);
+export const db = drizzle({ client });
 
 // Initially the event stream lived in a memory array that would vanish on restart.
 // Every event is a row so the inspector can replay the whole timeline. Including work that happened to before a crash.
