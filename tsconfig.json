@@ -48,5 +48,5 @@
       "@shared/*": ["./shared/*"]
     }
   },
-  "include": ["server","shared", "harness", "web"]
+  "include": ["server","shared", "harness", "web", "scripts"]
 }
