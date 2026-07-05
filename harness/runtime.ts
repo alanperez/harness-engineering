@@ -5,11 +5,17 @@ import { EventType } from "@shared/events";
 import { emit } from "./bus";
 import { model } from "./model";
 import {tools, runTool} from './tools';
-import { SYSTEM_PROMPT } from "./system-prompt";
+import {
+    buildContext,
+    summarize,
+    estimateTokens,
+    MAX_CONTEXT_TOKENS,
+    KEEP_CONTEXT_TOKENS,
+} from "./memory";
 
 
 // Safety cap so a confused model can't loop forever (you can think of a step as a turn or a loop)
-const MAX_STEPS = 10;
+const MAX_STEPS = 30;
 
 type ToolCall = { toolCallId: string, toolName: string, input: Record<string, unknown> };
 
@@ -53,15 +59,15 @@ async function toolStep(workflowId: string, call: ToolCall): Promise<Record<stri
 
 /**
  * The Durable Agent Loop
- * Structurally its the same as the previous while loop, but every model call and every tool call is a DBOS step.
- * DBOS checkpoints each steps result to Postgres. If the process crashes mid step, DBOS recovers this workflow on the next launch and resumes from the last completed step
- *  - no repeated LLM calls
- *  - no duplicate sends
- *  - no lost work
  * 
- * The catch: the workflow body itself reruns on recovery, so it must be deterministic.
- * All non-determinism ( the model, the tools ,the clock ) lives inside steps
- * the body just orchestrates and rebuilds `messages` from the cached step results.
+ * We keep the conversation as  a list of TURNS.
+ * Each pass:
+ *  1. if we have too many turns, compact the oldest into running summary
+ *  2. hydrate the context (system + task + summary + recent turns)
+ *  3. run one model turn over that context, not the whole history
+ * 
+ *  So the tokens we send stay roughly flat no matter how long the task runs.
+ *  The full history still lives, durably in the Postgres event log
  */
 
 async function agentWorkflow(input: string): Promise<string> {
@@ -72,26 +78,51 @@ async function agentWorkflow(input: string): Promise<string> {
         { name: "started" } // name of the step that will bei n the database
     );
 
-    const messages: ModelMessage[] = [
-        { role: "system", content: SYSTEM_PROMPT },
-        { role: "user", content: input }
-    ]
+    const turns: ModelMessage[][] = [];
+    let summary = ""
 
     let step = 0;
     while(step < MAX_STEPS) {
-        const turn = await DBOS.runStep(() => modelTurn(workflowId, messages), {
-            name: `mode-${step}`
-        })
+        // 1. Compact while the recent window is over budget, peel the oldest turns into the running summary (keeping at least the last turn verbatim)
+        if(estimateTokens(turns.flat()) > MAX_CONTEXT_TOKENS) {
+            const old: ModelMessage[][] = [];
+            while (turns.length > 1 && estimateTokens(turns.flat()) > KEEP_CONTEXT_TOKENS) {
+                const oldest = turns.shift();
+                if(oldest) old.push(oldest);
+            }
 
+            if(old.length > 0) {
+                summary = await DBOS.runStep(() => summarize(old, summary), { name: `summarize-${step}` });
+                const contextTokens = estimateTokens(buildContext(input, summary, turns));
+                await DBOS.runStep(
+                    () =>
+                        emit({
+                            type: EventType.MemoryCompacted,
+                            workflowId,
+                            summarizedTurns: old.length,
+                            contextTokens,
+                            summary
+                        }),
+                        { name: `compacted-${step}` },
+                );
+            }
+        }
 
-        // Append the models models messages, including any tool results to history.
-        messages.push(...turn.responseMessages);
+        // 2 & 3, Hydrate the context and run one turn over it.
+        const context = buildContext(input, summary, turns);
+        const turn = await DBOS.runStep(() => modelTurn(workflowId, context), { name: `model-${step}` });
+
+        const turnMessages: ModelMessage[] = [...turn.responseMessages];
 
         // No more tool calls means the model answered, so we are done.
         if(turn.toolCalls.length === 0) {
             await DBOS.runStep(
                 () => emit({ type: EventType.ModelCompleted, workflowId, text: turn.text }),
                 { name: `model-done-${step}` },
+            );
+            await DBOS.runStep(
+                () => emit({ type: EventType.WorkflowCompleted, workflowId, output: turn.text }),
+                { name: "completed" }
             );
             return turn.text;
         }
@@ -101,8 +132,8 @@ async function agentWorkflow(input: string): Promise<string> {
             const output = await DBOS.runStep(() => toolStep(workflowId, call), {
                 name: `tool-${call.toolCallId}`,
             })
-            // Feed the tool result back to the model on the next turn.
-            messages.push({
+            
+            turnMessages.push({
                 role: "tool",
                 content: [
                     {
@@ -114,7 +145,7 @@ async function agentWorkflow(input: string): Promise<string> {
                 ]
             })
         }
-        
+        turns.push(turnMessages);
         step++;
     }
 
