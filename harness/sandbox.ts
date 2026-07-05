@@ -48,6 +48,7 @@ export async function runInSandbox(
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+    // returns the first one that finishes
     return Promise.race([
         promise,
         new Promise<T>((_, reject) => 
