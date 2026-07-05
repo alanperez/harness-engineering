@@ -1,10 +1,11 @@
 import {DBOS} from "@dbos-inc/dbos-sdk";
 import {streamText} from "ai"; // goes to our llm provider with our messages and stream the response back, going stream to stream in the ui token by token
-import type { ModelMessage, JSONValue } from "ai";
+import type { ModelMessage, JSONValue, ToolSet } from "ai";
 import { EventType } from "@shared/events";
 import { emit } from "./bus";
 import { model } from "./model";
-import {tools, runTool} from './tools';
+import {runTool} from './tools';
+import { triageAgent, agents } from "./agents";
 import {
     buildContext,
     summarize,
@@ -24,8 +25,8 @@ type Turn = { text: string, toolCalls: ToolCall[], responseMessages: ModelMessag
 
 // One model turn: stream tokens out as events, then return the assistants messages and any tool calls.
 //We run this as a DBOS step, so a completed turn is checkpointed and never re-called, a crash WON'T rebill the LLM.
-async function modelTurn(workflowId: string, messages: ModelMessage[]): Promise<Turn> {
-  const result = streamText({ model, messages, tools });
+async function modelTurn(workflowId: string, context: ModelMessage[], agentTools: ToolSet): Promise<Turn> {
+  const result = streamText({ model, messages: context, tools: agentTools });
 
   for await (const part of result.fullStream) {
     if (part.type === "text-delta") {
@@ -57,17 +58,27 @@ async function toolStep(workflowId: string, call: ToolCall): Promise<Record<stri
     return output;
 }
 
+// helper function that goes deeper onto the tool result.
+function toolResultMessage(call: ToolCall, value: JSONValue): ModelMessage {
+    return {
+        role: "tool",
+        content: [
+            { type: "tool-result", toolCallId: call.toolCallId, toolName: call.toolName, output: { type: "json", value}},
+        ]
+    }
+}
+
 /**
- * The Durable Agent Loop
+ * The Durable Agent Loop - now a general RUNTIME that runs any agent.
  * 
- * We keep the conversation as  a list of TURNS.
- * Each pass:
- *  1. if we have too many turns, compact the oldest into running summary
- *  2. hydrate the context (system + task + summary + recent turns)
- *  3. run one model turn over that context, not the whole history
+ * The loop is identical to before, with two additions
+ *  - it runs the CURRENT agents prompt + tools ( start: triage )
+ *  - the `handoff` tool isn't executed, the harness intercepts it and SWITCHES
+ * the running agent, keeping the conversation. Control transfers laterally.
  * 
- *  So the tokens we send stay roughly flat no matter how long the task runs.
- *  The full history still lives, durably in the Postgres event log
+ * `currentAgent` is rebuilt deterministically on recovery
+ * ( the handoff is a consequence of a cached model decision)
+ * so this composes with durability.
  */
 
 async function agentWorkflow(input: string): Promise<string> {
@@ -78,12 +89,13 @@ async function agentWorkflow(input: string): Promise<string> {
         { name: "started" } // name of the step that will bei n the database
     );
 
+    let currentAgent = triageAgent;
     const turns: ModelMessage[][] = [];
-    let summary = ""
+    let summary = "";
 
     let step = 0;
     while(step < MAX_STEPS) {
-        // 1. Compact while the recent window is over budget, peel the oldest turns into the running summary (keeping at least the last turn verbatim)
+        // 1. Compact old turns once the window is over budget.
         if(estimateTokens(turns.flat()) > MAX_CONTEXT_TOKENS) {
             const old: ModelMessage[][] = [];
             while (turns.length > 1 && estimateTokens(turns.flat()) > KEEP_CONTEXT_TOKENS) {
@@ -93,7 +105,7 @@ async function agentWorkflow(input: string): Promise<string> {
 
             if(old.length > 0) {
                 summary = await DBOS.runStep(() => summarize(old, summary), { name: `summarize-${step}` });
-                const contextTokens = estimateTokens(buildContext(input, summary, turns));
+                const contextTokens = estimateTokens(buildContext(currentAgent.systemPrompt,input, summary, turns));
                 await DBOS.runStep(
                     () =>
                         emit({
@@ -108,9 +120,9 @@ async function agentWorkflow(input: string): Promise<string> {
             }
         }
 
-        // 2 & 3, Hydrate the context and run one turn over it.
-        const context = buildContext(input, summary, turns);
-        const turn = await DBOS.runStep(() => modelTurn(workflowId, context), { name: `model-${step}` });
+        // 2 & 3, Hydrate the CURRENT agent's context and run one turn over it.
+        const context = buildContext(currentAgent.systemPrompt, input, summary, turns);
+        const turn = await DBOS.runStep(() => modelTurn(workflowId, context, currentAgent.tools), { name: `model-${step}` });
 
         const turnMessages: ModelMessage[] = [...turn.responseMessages];
 
@@ -129,37 +141,42 @@ async function agentWorkflow(input: string): Promise<string> {
 
         // When we do have tool calls, iterate through each call and run it oursel
         for (const call of turn.toolCalls) {
-            const output = await DBOS.runStep(() => toolStep(workflowId, call), {
-                name: `tool-${call.toolCallId}`,
-            })
-            
-            turnMessages.push({
-                role: "tool",
-                content: [
-                    {
-                        type: "tool-result",
-                        toolCallId: call.toolCallId,
-                        toolName: call.toolName,
-                        output: { type: "json", value: output as JSONValue}
-                    }
-                ]
-            })
-        }
-        turns.push(turnMessages);
-        step++;
+
+            if(call.toolName === "handoff") {
+                // The harness intercepts handoff: switch the running agent, don't run a tool.
+                const to = String(call.input.to ?? "");
+                const reason = String(call.input.reason ?? "");
+                const from = currentAgent.name;
+
+                await DBOS.runStep(
+                    () => emit({ type: EventType.AgentHandoff, workflowId, from, to, reason}),
+                    { name: `handoff-${call.toolCallId}` }
+                );
+                currentAgent = agents[to] ?? currentAgent;
+                turnMessages.push(toolResultMessage(call, { ok: true, handedOffTo: to }));
+            } else {
+        const output = await DBOS.runStep(() => toolStep(workflowId, call), {
+          name: `tool-${call.toolCallId}`,
+        });
+        turnMessages.push(toolResultMessage(call, output as JSONValue));
+      }
     }
 
-    await DBOS.runStep(
-        () => emit({
-            type: EventType.WorkflowFailed,
-            workflowId,
-            error: `Hit the ${MAX_STEPS}-step limit without finishing.`,
-        }),
-        { name: "failed" },
-    );
-    return ""
-}
+    turns.push(turnMessages);
+    step++;
+  }
 
+  await DBOS.runStep(
+    () =>
+      emit({
+        type: EventType.WorkflowFailed,
+        workflowId,
+        error: `Hit the ${MAX_STEPS}-step limit without finishing.`,
+      }),
+    { name: "failed" },
+  );
+  return "";
+}
 // Register the workflow with DBOS `runAgentWorkflow` is durable and recoverable.
 export const runAgentWorkflow = DBOS.registerWorkflow(agentWorkflow, {
     name: "agentWorkflow"
