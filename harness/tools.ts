@@ -6,7 +6,7 @@ import { runInSandbox, type SandboxApi } from "./sandbox";
 type Charge = { id: string; amount: number; date: string; description: string };
 
 // Note the planted duplicate: ch_001 and ch_002 are the same charge.
-const CHARGES: Record<string, Charge[]> = {
+export const CHARGES: Record<string, Charge[]> = {
   cus_88121: [
     { id: "ch_001", amount: 4900, date: "2026-05-01", description: "Pro plan — monthly" },
     { id: "ch_002", amount: 4900, date: "2026-05-01", description: "Pro plan — monthly" },
@@ -14,7 +14,7 @@ const CHARGES: Record<string, Charge[]> = {
   ],
 };
 
-function searchKB(query: string): string[] {
+export function searchKB(query: string): string[] {
   const q = query.toLowerCase();
   const hits= Object.entries(KNOWLEDGE_BASE)
     .filter(([key]) => q.includes(key))
@@ -118,7 +118,7 @@ export async function runTool(
         customerId: args.customerId,
         chargeId: args.chargeId,
         amountCents: args.amountCents
-      }
+      };
     default:
       throw new Error(`unknown tool: ${name}`);
   }
