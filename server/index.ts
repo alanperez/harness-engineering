@@ -7,6 +7,7 @@ import express from "express";
 import { createServer } from "node:http";
 import { WebSocketServer, type WebSocket } from "ws";
 import { runAgentWorkflow } from "../harness/runtime";
+import { runSupervisorWorkflow } from '../harness/supervisor';
 import { EventType, type ClientMessage} from "@shared/events";
 
 const PORT = Number(process.env.PORT ?? 8787);
@@ -63,8 +64,12 @@ async function main() {
             }
 
             if(message.type === "submit_task") {
+                // Pick the runtime : single agent loop or the supervisor
+                const workflow =
+                    message.mode === "supervised" ? runSupervisorWorkflow : runAgentWorkflow;
+
                 // Start the durable workflow in the background. It reports via the event stream and we dont wait for the result here
-                await DBOS.startWorkflow(runAgentWorkflow)(message.input);
+                await DBOS.startWorkflow(workflow)(message.input);
             }
         });
 
