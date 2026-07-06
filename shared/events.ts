@@ -68,4 +68,5 @@ export type ClientMessage = {
   type: "submit_task";
   input: string;
   mode?: "default" | "supervised";
+  code?: any;
 };

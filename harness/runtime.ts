@@ -18,6 +18,11 @@ import {
 // Safety cap so a confused model can't loop forever (you can think of a step as a turn or a loop)
 const MAX_STEPS = 30;
 
+// Tools that require a human's go ahead before they run.
+// ( just the irreversible one for now, the billing agents refund)
+const NEEEDS_APPROVAL = new Set(["issueRefund"]);
+const APPROVAL_TIMEOUT_S = 86_400; // up to a day, a human approval is an unbounded wait.
+
 type ToolCall = { toolCallId: string, toolName: string, input: Record<string, unknown> };
 
 // each time we do a tool call its a turn, we want to keep track of our turns in the eventlog 
@@ -153,7 +158,52 @@ async function agentWorkflow(input: string): Promise<string> {
                     { name: `handoff-${call.toolCallId}` }
                 );
                 currentAgent = agents[to] ?? currentAgent;
-                turnMessages.push(toolResultMessage(call, { ok: true, handedOffTo: to }));
+                turnMessages.push(toolResultMessage(call, {
+                    ok: true,
+                    message: `You are now the ${to} specialist. Takeover and FINISH the task by calling the tools you need, do the work, don't just acknowledge the handoff.`,
+
+                })
+            );
+            } else if(NEEEDS_APPROVAL.has(call.toolName)) {
+                // HUMAN IN THE LOOP. Ask, then SUSPEND the (durable) workflow
+                // until a human decides. recv() can wait minutes or days
+                // and because the workflow is durable, the process can crash and resume right here.
+                await DBOS.runStep(
+                    () => 
+                        emit({
+                            type: EventType.ApprovalRequested,
+                            workflowId,
+                            toolCallId: call.toolCallId,
+                            action: call.toolName,
+                            args: call.input
+                        }),
+                        { name: `approval-req-${call.toolCallId}` }
+                );
+
+        const decision = await DBOS.recv<{ approved: boolean }>("approval", APPROVAL_TIMEOUT_S);
+        const approved = decision?.approved ?? false;
+
+        await DBOS.runStep(
+          () =>
+            emit({ type: EventType.ApprovalResolved, workflowId, toolCallId: call.toolCallId, approved }),
+          { name: `approval-res-${call.toolCallId}` },
+        );
+
+        if (approved) {
+          const output = await DBOS.runStep(() => toolStep(workflowId, call), {
+            name: `tool-${call.toolCallId}`,
+          });
+          turnMessages.push(toolResultMessage(call, output as JSONValue));
+        } else {
+          turnMessages.push(
+            toolResultMessage(call, {
+              approved: false,
+              message:
+                "A human did NOT approve this action. Do not retry — tell the customer it needs manual review.",
+            }),
+          );
+        }
+
             } else {
         const output = await DBOS.runStep(() => toolStep(workflowId, call), {
           name: `tool-${call.toolCallId}`,
